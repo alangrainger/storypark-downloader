@@ -131,10 +131,17 @@ interface CentreResponse {
 export class StoryparkClient {
   private readonly centres = new Map<string, Promise<CentreInfo | undefined>>()
 
+  /**
+   * The `sp_media_auth=...` pair from the latest API response. Media URLs on media.app.storypark.com
+   * need it as well as their signed `t` token. Every signed-in API response sets it, valid ~59 min.
+   */
+  private mediaAuth = ''
+
   constructor(private readonly cookie: string) {}
 
   private headers(accept: string): Record<string, string> {
-    return { Cookie: this.cookie, Accept: accept, 'User-Agent': 'storypark-downloader' }
+    const cookie = this.mediaAuth ? `${this.cookie}; ${this.mediaAuth}` : this.cookie
+    return { Cookie: cookie, Accept: accept, 'User-Agent': 'storypark-downloader' }
   }
 
   /** GET a JSON endpoint. A 401, or a redirect to the login page, means the cookie is dead. */
@@ -142,6 +149,8 @@ export class StoryparkClient {
     const res = await fetch(BASE + path, { headers: this.headers('application/json'), redirect: 'manual' })
     if (res.status === 401 || (res.status >= 300 && res.status < 400)) throw new AuthError()
     if (!res.ok) throw new Error(`GET ${path} -> HTTP ${res.status}`)
+    const mediaAuth = res.headers.getSetCookie().find(c => c.startsWith('sp_media_auth='))
+    if (mediaAuth) this.mediaAuth = mediaAuth.split(';')[0]
     return res.json() as Promise<T>
   }
 
@@ -221,12 +230,28 @@ export class StoryparkClient {
     return p
   }
 
-  /** Open a media download, following the redirect to the CDN. Caller streams the body. */
+  /**
+   * Open a media download. Caller streams the body. A 401 usually means sp_media_auth has lapsed,
+   * so refresh it with one API call and retry once; the API call itself throws AuthError if the
+   * session is dead, so a second 401 is a media problem, not an expired cookie.
+   * Storypark issues a new sp_media_auth only to a request that carries none, so drop it first.
+   */
   async openMedia(url: string): Promise<Response> {
-    const res = await fetch(url, { headers: this.headers('*/*'), redirect: 'follow' })
-    if (res.status === 401 || res.url.includes('/users/sign_in')) throw new AuthError()
+    let res = await this.fetchMedia(url)
+    if (res.status === 401) {
+      this.mediaAuth = ''
+      await this.getJson('/api/v3/users/me')
+      res = await this.fetchMedia(url)
+      if (res.status === 401) throw new Error('GET media -> HTTP 401 with a valid session (sp_media_auth not accepted)')
+    }
+    if (res.url.includes('/users/sign_in')) throw new AuthError()
     if (!res.ok) throw new Error(`GET media -> HTTP ${res.status}`)
     if ((res.headers.get('content-type') ?? '').startsWith('text/html')) throw new AuthError()
     return res
+  }
+
+  /** GET a media URL with both cookies, following any redirect. */
+  private fetchMedia(url: string): Promise<Response> {
+    return fetch(url, { headers: this.headers('*/*'), redirect: 'follow' })
   }
 }
